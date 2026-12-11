@@ -2,11 +2,11 @@
 
 <p>Windows 11 本地手办摄影后期工具 · 0.3.0 · x64</p>
 
-<p>用 iPhone 拍摄手办后，可以在同一处查看原片和 Apple 编辑记录，检查曝光和景深，局部调整暗部、高光与质感，再交给 Photoshop 精修。没有 Photoshop 也可以完成本地导出。应用使用 CPU，处理时不上传图片，不需要登录或 API 密钥。</p>
+<p>用 iPhone 拍摄手办后，可以在同一处查看原片和 Apple 编辑记录，检查曝光和景深，局部调整暗部、高光与质感，再使用 Photoshop 精修。没有 Photoshop 也可以完成本地导出。使用 CPU，处理时不上传图片，不需要登录或 API 密钥。</p>
 
 <h2>快速启动</h2>
 
-<p><strong>Windows 免安装版</strong>　完整解压 Windows x64 ZIP，双击 <code>FigureWorkbench.exe</code>。请将同目录的 <code>_internal</code>、模型、脚本及依赖一起保留。无需另装 Python。这个构建没有代码签名。</p>
+<p><strong>Windows 免安装版</strong>　完整解压 Windows x64 ZIP，双击 <code>FigureWorkbench.exe</code>。请将同目录的 <code>_internal</code>、模型、脚本及依赖一起保留。无需另装 Python。</p>
 
 <p><strong>源码版</strong>　安装 64 位 Python 3.12 和 <a href="https://docs.astral.sh/uv/">uv</a>。在仓库根目录打开 PowerShell。首次安装依赖需要网络。</p>
 
