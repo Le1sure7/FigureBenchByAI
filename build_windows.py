@@ -28,7 +28,7 @@ def main():
         "--exclude-module", "pytest", "--exclude-module", "tkinter",
         str(root / "launcher.py"),
     ], check=True)
-    for doc in ("README.md", "THIRD_PARTY.md"):
+    for doc in ("README.md", "THIRD_PARTY.md", "LGPL-3.0.txt", "GPL-3.0.txt"):
         shutil.copyfile(root / doc, target / doc)
     licenses = target / "licenses"
     licenses.mkdir()
