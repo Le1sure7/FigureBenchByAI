@@ -1,0 +1,25 @@
+[project]
+name = "figurine-photo-workbench"
+version = "0.3.0"
+description = "Local figurine photo editor with ONNX subject detection and Photoshop round trips"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "Pillow>=12.2,<14",
+    "pillow-heif>=1.9,<2",
+    "numpy>=2.2,<3",
+    "opencv-python-headless>=4.11,<5",
+    "PySide6-Essentials>=6.10,<7",
+    "psd-tools==1.27.0",
+]
+
+[dependency-groups]
+build = [
+    "pyinstaller>=6.22.3",
+]
+dev = ["pytest>=8,<10"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

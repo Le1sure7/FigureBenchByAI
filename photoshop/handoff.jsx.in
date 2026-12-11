@@ -1,0 +1,188 @@
+#target photoshop
+(function () {
+    var folder = File($.fileName).parent;
+    var spec = __PACKAGE__;
+    var previous = app.displayDialogs;
+    var target = null;
+    var stage = "start";
+    var c = charIDToTypeID, s = stringIDToTypeID;
+    function asset(name) {
+        if (!name || /[\\\/:]/.test(name) || name.charAt(0) === ".") throw Error("Invalid asset name");
+        return new File(folder.fsName + "/" + name);
+    }
+    function record(value) {
+        var log = asset("photoshop-run.log");
+        log.encoding = "UTF-8";
+        if (log.open("a")) { log.writeln(new Date().toUTCString() + " | " + value); log.close(); }
+    }
+    function step(value) { stage = value; record(value); }
+    function load(name) {
+        var file = asset(name);
+        if (!file.exists) throw Error("Missing " + name);
+        for (var i = 0; i < app.documents.length; i++) {
+            var path = null;
+            try { path = app.documents[i].fullName.fsName; } catch (ignore) {}
+            if (path && path.toLowerCase() === file.fsName.toLowerCase()) throw Error("Close the existing working copy first: " + name);
+        }
+        var doc = app.open(file);
+        if (doc.width.as("px") !== spec.width || doc.height.as("px") !== spec.height) {
+            doc.close(SaveOptions.DONOTSAVECHANGES);
+            throw Error("Size mismatch: " + name);
+        }
+        return doc;
+    }
+    function hasMask(layer) {
+        var ref = new ActionReference();
+        ref.putIdentifier(s("layer"), layer.id);
+        var desc = executeActionGet(ref);
+        return desc.hasKey(s("hasUserMask")) && desc.getBoolean(s("hasUserMask"));
+    }
+    function copyMask(layer, filename) {
+        var count = target.layers.length;
+        app.activeDocument = target;
+        target.activeLayer = layer;
+        if (!hasMask(layer)) {
+            var make = new ActionDescriptor();
+            make.putClass(c("Nw  "), c("Chnl"));
+            var at = new ActionReference();
+            at.putEnumerated(c("Chnl"), c("Chnl"), c("Msk "));
+            make.putReference(c("At  "), at);
+            make.putEnumerated(c("Usng"), c("UsrM"), c("RvlA"));
+            executeAction(c("Mk  "), make, DialogModes.NO);
+        }
+        var select = new ActionDescriptor();
+        var channel = new ActionReference();
+        channel.putEnumerated(c("Chnl"), c("Chnl"), c("Msk "));
+        select.putReference(c("null"), channel);
+        select.putBoolean(c("MkVs"), false);
+        executeAction(c("slct"), select, DialogModes.NO);
+        var source = load(filename);
+        try {
+            app.activeDocument = target;
+            var apply = new ActionDescriptor(), calculation = new ActionDescriptor();
+            var from = new ActionReference();
+            from.putEnumerated(c("Chnl"), c("Chnl"), c("Gry "));
+            from.putIdentifier(c("Dcmn"), source.id);
+            calculation.putReference(c("T   "), from);
+            calculation.putEnumerated(c("Clcl"), c("Clcn"), c("Nrml"));
+            calculation.putBoolean(c("PrsT"), false);
+            apply.putObject(c("With"), c("Clcl"), calculation);
+            executeAction(c("AppI"), apply, DialogModes.NO);
+        } finally { source.close(SaveOptions.DONOTSAVECHANGES); }
+        app.activeDocument = target;
+        if (target.layers.length !== count) throw Error("Unexpected raster layer: " + filename);
+        target.activeChannels = target.componentChannels;
+        if (!hasMask(layer)) throw Error("Mask missing on " + layer.name);
+    }
+    function layerFrom(item) {
+        var input = load(item.raster);
+        var layer;
+        try { layer = input.activeLayer.duplicate(target, ElementPlacement.PLACEATBEGINNING); }
+        finally { input.close(SaveOptions.DONOTSAVECHANGES); }
+        app.activeDocument = target;
+        target.activeLayer = layer;
+        layer.name = item.name;
+        copyMask(layer, item.mask_png);
+        layer.visible = item.visible;
+    }
+    function adjustment(name, kind, enabled) {
+        var desc = new ActionDescriptor();
+        var ref = new ActionReference();
+        ref.putClass(s("adjustmentLayer"));
+        desc.putReference(c("null"), ref);
+        var layer = new ActionDescriptor();
+        layer.putString(s("name"), name);
+        var values = new ActionDescriptor();
+        if (kind === "brightnessEvent") {
+            values.putInteger(s("brightness"), Math.round(spec.settings.color.exposure * 36));
+            values.putInteger(s("contrast"), Math.round(spec.settings.color.contrast * 35));
+            values.putBoolean(s("useLegacy"), false);
+        } else {
+            values.putEnumerated(s("presetKind"), s("presetKindType"), s("presetKindDefault"));
+        }
+        layer.putObject(s("type"), s(kind), values);
+        desc.putObject(s("using"), s("adjustmentLayer"), layer);
+        executeAction(s("make"), desc, DialogModes.NO);
+        var result = target.activeLayer;
+        result.name = name;
+        copyMask(result, "adjustment-mask.png");
+        result.visible = enabled;
+    }
+    try {
+        var destination = asset(spec.output);
+        var receipt = asset("photoshop-verified.json");
+        if (destination.exists || receipt.exists) throw Error("Output already exists. Use a fresh package.");
+        step("open working copy");
+        app.displayDialogs = DialogModes.NO;
+        var original = load("original.png");
+        try { target = original.duplicate("Figurine"); }
+        finally { original.close(SaveOptions.DONOTSAVECHANGES); }
+        app.activeDocument = target;
+        if (target.activeLayer.isBackgroundLayer) target.activeLayer.isBackgroundLayer = false;
+        target.activeLayer.name = "Original";
+        target.activeLayer.allLocked = true;
+        var masked = ["Basic Adjustment", "Final Color"];
+        for (var i = 0; i < spec.layers.length; i++) {
+            step("import " + spec.layers[i].name);
+            layerFrom(spec.layers[i]);
+            masked.push(spec.layers[i].name);
+        }
+        var extras = ["Retouch", "Detail Enhancement"];
+        var foundEmptyCount = 0;
+        for (var j = 0; j < extras.length; j++) {
+            var found = false;
+            for (var k = 0; k < spec.layers.length; k++) if (spec.layers[k].name === extras[j]) found = true;
+            if (!found) {
+                foundEmptyCount++;
+                var empty = target.artLayers.add();
+                empty.name = extras[j];
+                empty.visible = false;
+            }
+        }
+        step("tone adjustments");
+        adjustment("Basic Adjustment", "brightnessEvent", spec.settings.color_on);
+        adjustment("Final Color", "curves", false);
+        step("save PSD");
+        if (target.layers.length !== masked.length + 1 + foundEmptyCount) throw Error("Unexpected layer count");
+        var options = new PhotoshopSaveOptions();
+        options.layers = true;
+        options.maximizeCompatibility = true;
+        options.embedColorProfile = true;
+        options.alphaChannels = true;
+        target.saveAs(destination, options, false, Extension.LOWERCASE);
+        target.close(SaveOptions.DONOTSAVECHANGES);
+        target = null;
+        step("reopen PSD");
+        target = app.open(destination);
+        if (target.width.as("px") !== spec.width || target.height.as("px") !== spec.height) throw Error("PSD dimension mismatch");
+        var required = ["Original","Subject Mask","Depth Effect","Retouch","Detail Enhancement","Basic Adjustment","Final Color"];
+        for (var n = 0; n < required.length; n++) target.artLayers.getByName(required[n]);
+        for (var m = 0; m < masked.length; m++) {
+            if (!hasMask(target.artLayers.getByName(masked[m]))) throw Error("Missing mask: " + masked[m]);
+        }
+        step("test editable layers");
+        var before = target.activeHistoryState;
+        var depth = target.artLayers.getByName("Depth Effect");
+        depth.visible = !spec.settings.depth_on;
+        if (depth.visible === spec.settings.depth_on) throw Error("Depth visibility test failed");
+        var detail = target.artLayers.getByName("Detail Enhancement");
+        detail.opacity = 75;
+        if (Math.abs(detail.opacity - 75) > 1) throw Error("Layer opacity test failed");
+        target.activeHistoryState = before;
+        target.close(SaveOptions.DONOTSAVECHANGES);
+        target = app.open(destination);
+        if (target.artLayers.getByName("Depth Effect").visible !== spec.settings.depth_on) throw Error("Saved visibility mismatch");
+        receipt.encoding = "UTF-8";
+        if (!receipt.open("w")) throw Error("Cannot create receipt");
+        receipt.write('{"result":"passed","host":"Photoshop JSX","photoshop":"' + app.version + '","width":' + spec.width + ',"height":' + spec.height + ',"layers":["' + required.join('","') + '"],"masks":["' + masked.join('","') + '"],"verified":"reopen, visibility, opacity, restore"}');
+        receipt.close();
+        step("PASS");
+    } catch (error) {
+        record("FAIL at " + stage + " line " + error.line + " : " + error.message);
+        if (target && stage !== "start") {
+            try { target.close(SaveOptions.DONOTSAVECHANGES); } catch (ignore) {}
+        }
+    } finally {
+        app.displayDialogs = previous;
+    }
+}());

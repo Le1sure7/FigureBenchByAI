@@ -1,0 +1,169 @@
+const { app, action, constants, core, imaging } = require("photoshop");
+const { storage } = require("uxp");
+const fs = storage.localFileSystem;
+const binary = storage.formats.binary;
+
+function member(name) {
+    if (typeof name !== "string" || !name || /[\\/:]/.test(name) || name.startsWith(".")) {
+        throw new Error("交接包包含无效的文件名");
+    }
+    return name;
+}
+
+async function ensureNewFile(folder, fileName) {
+    const entries = await folder.getEntries();
+    if (entries.some((entry) => entry.name.toLowerCase() === fileName.toLowerCase())) {
+        throw new Error("交接目录已有 " + fileName + "。请生成新交接包再试。");
+    }
+    return folder.createFile(fileName, { overwrite: false });
+}
+
+async function putMask(target, layer, folder, name, width, height) {
+    const entry = await folder.getEntry(member(name));
+    const bytes = new Uint8Array(await entry.read({ format: binary }));
+    if (bytes.length !== width * height) {
+        throw new Error("蒙版尺寸与主图不匹配：" + name);
+    }
+    const data = await imaging.createImageDataFromBuffer(bytes, {
+        width, height, components: 1, chunky: true, colorSpace: "Grayscale",
+    });
+    try {
+        await imaging.putLayerMask({
+            documentID: target.id, layerID: layer.id, imageData: data,
+            kind: "user", replace: true,
+        });
+    } finally {
+        data.dispose();
+    }
+}
+
+async function paste(target, folder, raster, name) {
+    const source = await app.open(await folder.getEntry(member(raster)));
+    try {
+        const [layer] = await source.duplicateLayers([source.layers[0]], target);
+        app.activeDocument = target;
+        layer.name = name;
+        return layer;
+    } finally {
+        await source.close(constants.SaveOptions.DONOTSAVECHANGES);
+        app.activeDocument = target;
+    }
+}
+
+async function adjustment(target, name, type) {
+    app.activeDocument = target;
+    const [response] = await action.batchPlay([{
+        _obj: "make",
+        _target: [{ _ref: "adjustmentLayer" }],
+        using: { _obj: "adjustmentLayer", name, type },
+        _options: { dialogOptions: "dontDisplay" },
+    }], {});
+    if (response && response._obj === "error") {
+        throw new Error(response.message || ("创建调整层失败：" + name));
+    }
+    const layer = target.activeLayers[0];
+    layer.name = name;
+    return layer;
+}
+
+async function checkReopened(document, visibleNames, masks) {
+    for (const name of visibleNames) {
+        const layer = Array.from(document.layers).find((entry) => entry.name === name);
+        if (!layer) throw new Error("重新打开验证时缺少图层：" + name);
+        if (masks.includes(name)) {
+            const bitmap = await imaging.getLayerMask({
+                documentID: document.id, layerID: layer.id, kind: "user",
+                sourceBounds: { left: 0, top: 0, right: 8, bottom: 8 },
+            });
+            if (!bitmap.imageData) throw new Error("蒙版验证失败：" + name);
+            bitmap.imageData.dispose();
+        }
+    }
+}
+
+async function run() {
+    const folder = await fs.getFolder();
+    if (!folder) return;
+    const entry = await folder.getEntry("photoshop.json");
+    const spec = JSON.parse(await entry.read());
+    const { width, height } = spec;
+    if (spec.schema !== 1 || !Number.isInteger(width) || !Number.isInteger(height) ||
+        width < 1 || height < 1 || width * height > 80000000 || !Array.isArray(spec.layers)) {
+        throw new Error("交接包版本或尺寸无效");
+    }
+    const destination = await ensureNewFile(folder, member(spec.output));
+    const receipt = await ensureNewFile(folder, "photoshop-verified.json");
+    const pastedNames = ["Original", "Basic Adjustment", "Final Color"];
+    const maskedNames = ["Basic Adjustment", "Final Color"];
+
+    await core.executeAsModal(async (context) => {
+        let target = await app.createDocument({
+            name: "手办后期",
+            width, height, resolution: 72,
+            fill: constants.DocumentFill.TRANSPARENT,
+            profile: "sRGB IEC61966-2.1",
+        });
+        const starter = target.layers[0];
+        try {
+            const original = await paste(target, folder, "original.png", "Original");
+            original.allLocked = true;
+            if (starter) await starter.delete();
+            for (const item of spec.layers) {
+                if (context.isCancelled) throw new Error("用户已取消");
+                const layer = await paste(target, folder, item.raster, item.name);
+                await putMask(target, layer, folder, item.mask, width, height);
+                layer.visible = !!item.visible;
+                pastedNames.push(item.name);
+                maskedNames.push(item.name);
+            }
+            for (const name of ["Retouch", "Detail Enhancement"]) {
+                if (pastedNames.includes(name)) continue;
+                const blank = await target.createLayer({ name });
+                blank.visible = false;
+                pastedNames.push(name);
+            }
+            const c = spec.settings.color;
+            // Photoshop layers apply a controllable starting point. The included reference shows the complete local render.
+            const basic = await adjustment(target, "Basic Adjustment", {
+                _obj: "brightnessEvent",
+                brightness: Math.max(-150, Math.min(150, Math.round(c.exposure * 36))),
+                contrast: Math.max(-100, Math.min(100, Math.round(c.contrast * 35))),
+                useLegacy: false,
+            });
+            await putMask(target, basic, folder, spec.adjustment_mask, width, height);
+            basic.visible = !!spec.settings.color_on;
+            const final = await adjustment(target, "Final Color", {
+                _obj: "curves",
+                presetKind: { _enum: "presetKindType", _value: "presetKindDefault" },
+            });
+            await putMask(target, final, folder, spec.adjustment_mask, width, height);
+            final.visible = false;
+            await target.saveAs.psd(destination, { embedColorProfile: true, maximizeCompatibility: true }, false);
+
+            await target.close(constants.SaveOptions.DONOTSAVECHANGES);
+            target = await app.open(destination);
+            if (target.width !== width || target.height !== height) throw new Error("PSD 重开后尺寸不符");
+            await checkReopened(target, pastedNames, maskedNames);
+            const editable = Array.from(target.layers).find((layer) => layer.name === "Depth Effect");
+            if (editable) {
+                const wasVisible = editable.visible;
+                editable.visible = !wasVisible;
+                if (editable.visible === wasVisible) throw new Error("景深图层开关未响应");
+                editable.visible = wasVisible;
+            }
+            await receipt.write(JSON.stringify({ result: "passed", photoshop: app.version,
+                width, height, layers: pastedNames, masks: maskedNames, verifiedAt: new Date().toISOString() }, null, 2));
+        } catch (error) {
+            if (target) {
+                try { await target.close(constants.SaveOptions.DONOTSAVECHANGES); } catch (_) { /* host may have closed it */ }
+            }
+            throw error;
+        }
+    }, { commandName: "建立手办后期工程" });
+
+    await app.showAlert("已保存并重新打开手办后期.psd。交接目录内有图层和蒙版验证记录。");
+}
+
+run().catch(async (error) => {
+    await app.showAlert("Photoshop 交接未完成。\n" + error.message + "\n可在交接目录手动导入图像与灰度蒙版。");
+});
